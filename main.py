@@ -5,6 +5,8 @@ import sys
 import traceback
 import threading
 import json
+import dataclasses
+import random
 
 # from utils.proxy_protocols import parse_vless_protocol
 from utils.network_tools import get_default_interface_ipv4
@@ -36,28 +38,66 @@ CONNECT_IP = config["CONNECT_IP"]
 CONNECT_PORT = config["CONNECT_PORT"]
 INTERFACE_IPV4 = get_default_interface_ipv4(CONNECT_IP)
 DATA_MODE = "tls"
-BYPASS_METHOD = "wrong_seq"
+BYPASS_METHOD = config["BYPASS_METHOD"] # "drop_by_ttl", "wrong_seq"
 
 ##################
 
 fake_injective_connections: dict[tuple, FakeInjectiveConnection] = {}
 
+@dataclasses.dataclass
+class StreamRelaySettings:
+    def __init__(self):
+        self.first_prefix_data = b""
+
+        # Fragmentation settings
+        self.max_read_size = 65536
+        self.frag_until_position = 0
+        self.frag_size_mid = 0
+        self.frag_size_dev = 0
+        self.frag_delay_mid = 0
+        self.frag_delay_dev = 0
+
 
 async def relay_main_loop(sock_1: socket.socket, sock_2: socket.socket, peer_task: asyncio.Task,
-                          first_prefix_data: bytes):
+                          settings: StreamRelaySettings):
     try:
         loop = asyncio.get_running_loop()
+        position = 0
+        max_read = min(max(settings.max_read_size, 256), 65536)
+        frag_size_min = min(max(settings.frag_size_mid - settings.frag_size_dev, 10), max_read)
+        frag_size_max = min(max(settings.frag_size_mid + settings.frag_size_dev, 10), max_read)
+        frag_delay_min = min(max(settings.frag_delay_mid - settings.frag_delay_dev, 0), 10.0)
+        frag_delay_max = min(max(settings.frag_delay_mid + settings.frag_delay_dev, 0), 10.0)
+
+        buf = bytearray(max_read)
+        whole_buf_view = memoryview(buf)
+        
         while True:
             try:
-                data = await loop.sock_recv(sock_1, 65575)
-                if not data:
+                frag_size = settings.max_read_size
+                frag_delay = 0
+                if position < settings.frag_until_position:
+                    frag_size = random.randint(frag_size_min, frag_size_max)
+                    frag_delay = random.uniform(frag_delay_min, frag_delay_max)
+
+                n_read = await loop.sock_recv_into(sock_1, whole_buf_view)
+                if n_read == 0:
                     raise ValueError("eof")
-                if first_prefix_data:
-                    data = first_prefix_data + data
-                    first_prefix_data = b""
-                sent_len = await loop.sock_sendall(sock_2, data)
-                if sent_len != len(data):
+                
+                read_view = whole_buf_view[:n_read]
+                position += len(read_view)
+
+                if settings.first_prefix_data:
+                    prefix = settings.first_prefix_data
+                    settings.first_prefix_data = b""
+                    await loop.sock_sendall(sock_2, prefix)
+
+                n_write = await loop.sock_sendall(sock_2, read_view)
+                if n_write != n_read:
                     raise ValueError("incomplete send")
+                
+                if frag_delay > 0:
+                    await asyncio.sleep(frag_delay)
             except Exception:
                 sock_1.close()
                 sock_2.close()
@@ -151,21 +191,31 @@ async def handle(incoming_sock: socket.socket, incoming_remote_addr):
         # if bypass_method == "wrong_checksum":
         #     ...
 
-        if BYPASS_METHOD == "wrong_seq":
+        if BYPASS_METHOD == "wrong_seq" or BYPASS_METHOD == "drop_by_ttl":
             try:
-                await asyncio.wait_for(fake_injective_conn.t2a_event.wait(), 2)
+                timeout = 2
+                if BYPASS_METHOD == "drop_by_ttl":
+                    # TODO: Is it useful to intercept the inbound ICMP?
+                    timeout = 0.25
+                await asyncio.wait_for(fake_injective_conn.t2a_event.wait(), timeout)
+                print(f"T2A ({fake_injective_conn.t2a_msg}) {fake_injective_conn.id}")
                 if fake_injective_conn.t2a_msg == "unexpected_close":
                     raise ValueError("unexpected close")
                 if fake_injective_conn.t2a_msg == "fake_data_ack_recv":
                     pass
                 else:
                     sys.exit("impossible t2a msg!")
-            except Exception:
-                fake_injective_conn.monitor = False
-                del fake_injective_connections[fake_injective_conn.id]
-                outgoing_sock.close()
-                incoming_sock.close()
-                return
+            except Exception as ex:
+                if isinstance(ex, asyncio.TimeoutError) and BYPASS_METHOD == "drop_by_ttl":
+                    # continue as normal
+                    print(f"T/O ({ex}) {fake_injective_conn.id}")
+                else:
+                    print(f"Exc ({ex}, {type(ex)}) {fake_injective_conn.id}")
+                    fake_injective_conn.monitor = False
+                    del fake_injective_connections[fake_injective_conn.id]
+                    outgoing_sock.close()
+                    incoming_sock.close()
+                    return
         else:
             sys.exit("unknown bypass method!")
 
@@ -183,9 +233,19 @@ async def handle(incoming_sock: socket.socket, incoming_remote_addr):
         #         incoming_sock.close()
         #         return
 
+        relay_settings_inbound = StreamRelaySettings()
+        relay_settings_outbound = StreamRelaySettings()
+
+        if BYPASS_METHOD == "drop_by_ttl":
+            relay_settings_outbound.frag_size_mid = 500
+            relay_settings_outbound.frag_size_dev = 400
+            relay_settings_outbound.frag_delay_mid = 0.4
+            relay_settings_outbound.frag_delay_dev = 0.35
+            relay_settings_outbound.frag_until_position = 2000
+
         oti_task = asyncio.create_task(
-            relay_main_loop(outgoing_sock, incoming_sock, asyncio.current_task(), b""))  # bytes([version, 0])
-        await relay_main_loop(incoming_sock, outgoing_sock, oti_task, b"")
+            relay_main_loop(outgoing_sock, incoming_sock, asyncio.current_task(), relay_settings_inbound))  # bytes([version, 0])
+        await relay_main_loop(incoming_sock, outgoing_sock, oti_task, relay_settings_outbound)
 
 
 
@@ -225,4 +285,6 @@ if __name__ == "__main__":
     print("\n")
     print("USDT (BEP20): 0x76a768B53Ca77B43086946315f0BDF21156bF424\n")
     print("@patterniha")
+    print("\n")
+    print("Patched by Sprime")
     asyncio.run(main())

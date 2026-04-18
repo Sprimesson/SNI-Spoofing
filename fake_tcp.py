@@ -22,7 +22,7 @@ class FakeInjectiveConnection(MonitorConnection):
         self.bypass_method = bypass_method
         self.peer_sock = peer_sock
         self.running_loop = asyncio.get_running_loop()
-
+        self.hops_estimate = 0
 
 class FakeTcpInjector(TcpInjector):
 
@@ -32,6 +32,8 @@ class FakeTcpInjector(TcpInjector):
 
     def fake_send_thread(self, packet: Packet, connection: FakeInjectiveConnection):
         time.sleep(0.001)
+
+        # 'packet' is the original ACK outbound packet after inbound SYN-ACK.
         with connection.thread_lock:
             if not connection.monitor:
                 return
@@ -43,14 +45,14 @@ class FakeTcpInjector(TcpInjector):
                 packet.ipv4.ident = (packet.ipv4.ident + 1) & 0xffff
             # if connection.bypass_method == "wrong_checksum":
             #     ...
-            if connection.bypass_method == "wrong_seq":
+            if connection.bypass_method == "drop_by_ttl":
+                packet.ipv4.ttl = max(connection.hops_estimate - 2, 1)
+                connection.fake_sent = True
+                self.w.send(packet, True)
+            elif connection.bypass_method == "wrong_seq":
                 packet.tcp.seq_num = (connection.syn_seq + 1 - len(packet.tcp.payload)) & 0xffffffff
                 connection.fake_sent = True
                 self.w.send(packet, True)
-
-
-
-
             else:
                 sys.exit("not implemented method!")
 
@@ -69,6 +71,25 @@ class FakeTcpInjector(TcpInjector):
             return
         if packet.tcp.ack and packet.tcp.syn and (not packet.tcp.rst) and (not packet.tcp.fin) and (
                 len(packet.tcp.payload) == 0):
+            
+            if connection.bypass_method == "drop_by_ttl":
+                if packet.ipv4 is None:
+                    self.on_unexpected_packet(packet, connection, "drop_by_ttl requires ipv4")
+                    return
+                init_reply_ttl = packet.ipv4.ttl
+                if init_reply_ttl > 16 and init_reply_ttl <= 32:
+                    connection.hops_estimate = 32 - init_reply_ttl
+                elif init_reply_ttl > 32 and init_reply_ttl <= 64:
+                    connection.hops_estimate = 64 - init_reply_ttl
+                elif init_reply_ttl > 64 and init_reply_ttl <= 128:
+                    connection.hops_estimate = 128 - init_reply_ttl
+                elif init_reply_ttl > 128 and init_reply_ttl <= 256:
+                    connection.hops_estimate = 256 - init_reply_ttl
+                else:
+                    self.on_unexpected_packet(packet, connection, "drop_by_ttl: not possible to guess hops")
+                    return
+                print(f"hops_estimate {connection.hops_estimate} for {connection.id}")
+            
             seq_num = packet.tcp.seq_num
             ack_num = packet.tcp.ack_num
             if connection.syn_ack_seq != -1 and connection.syn_ack_seq != seq_num:
